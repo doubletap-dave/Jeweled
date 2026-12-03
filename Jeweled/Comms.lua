@@ -41,6 +41,13 @@ local function sanitizeField(s)
 	return tostring(s):gsub("[;|%c]", "")
 end
 
+local function sanitizeAcct(s)
+	if type(s) ~= "string" or s == "" then return nil end
+	local clean = s:gsub("[^%w_%-]", ""):sub(1, 16)
+	if clean == "" then return nil end
+	return clean
+end
+
 local function splitFields(str, sep)
 	local out = {}
 	local start = 1
@@ -98,16 +105,36 @@ function Comms.New(addonNs, env)
 		end
 	end
 
+	local function getMyAcct()
+		local raw = env.myAcct and env.myAcct() or (addonNs.GetAcctId and addonNs.GetAcctId() or nil)
+		return sanitizeAcct(raw)
+	end
+
+	local function tagMyRankAcct()
+		local db = addonNs.DB and addonNs.DB()
+		local myGuid = env.myGuid()
+		local acct = getMyAcct()
+		if db and db.ranks and myGuid and acct and db.ranks[myGuid] and not db.ranks[myGuid].acct then
+			db.ranks[myGuid].acct = acct
+		end
+	end
+
 	function self.GetOnlineCount()
 		local now = env.getTime()
 		local myGuid = env.myGuid()
-		local count = 0
+		local myAcct = getMyAcct()
 		if myGuid and networkOn then
-			presence[myGuid] = { name = env.myName(), lastHeard = now }
+			presence[myGuid] = { name = env.myName(), lastHeard = now, acct = myAcct }
 		end
+		local seen = {}
+		local count = 0
 		for guid, info in pairs(presence) do
 			if (now - info.lastHeard) <= Comms.PRESENCE_TTL then
-				count = count + 1
+				local key = info.acct or guid
+				if not seen[key] then
+					seen[key] = true
+					count = count + 1
+				end
 			else
 				presence[guid] = nil
 			end
@@ -209,14 +236,20 @@ function Comms.New(addonNs, env)
 	local function buildHello()
 		local db = addonNs.DB and addonNs.DB()
 		local best = db and db.best or {}
-		return table.concat({
+		local acct = getMyAcct()
+		tagMyRankAcct()
+		local fields = {
 			Comms.PROTO_VERSION, "H",
 			sanitizeField(env.myGuid()),
 			sanitizeField(env.myName()),
 			tostring(math.floor(best.score or 0)),
 			tostring(math.floor((best.flightPPS or 0) * 10 + 0.5) / 10),
 			tostring(math.floor(best.games or 0)),
-		}, ";")
+		}
+		if acct then
+			fields[#fields + 1] = acct
+		end
+		return table.concat(fields, ";")
 	end
 
 	function self.SendBeacon(force)
@@ -232,33 +265,29 @@ function Comms.New(addonNs, env)
 	function self.BroadcastScore(score, pps, mode, route, moves, duration)
 		if not networkOn then return end
 		local nowTs = env.nowTs()
-		local msg = table.concat({
-			Comms.PROTO_VERSION, "S",
-			sanitizeField(env.myGuid()),
-			sanitizeField(env.myName()),
-			tostring(math.floor(score or 0)),
-			tostring(math.floor((pps or 0) * 10 + 0.5) / 10),
-			sanitizeField(mode or "classic"),
-			sanitizeField(route or ""),
-			tostring(math.floor(moves or 0)),
-			tostring(math.floor(duration or 0)),
-			tostring(math.floor(nowTs)),
-		}, ";")
-		if #msg > Comms.MAX_BYTES then
-			-- Trim route name if needed to stay under 240-byte door
-			local shortRoute = sanitizeField(route or ""):sub(1, 32)
-			msg = table.concat({
+		local acct = getMyAcct()
+		local function formatScoreMsg(routeStr)
+			local fields = {
 				Comms.PROTO_VERSION, "S",
 				sanitizeField(env.myGuid()),
 				sanitizeField(env.myName()),
 				tostring(math.floor(score or 0)),
 				tostring(math.floor((pps or 0) * 10 + 0.5) / 10),
 				sanitizeField(mode or "classic"),
-				shortRoute,
+				routeStr,
 				tostring(math.floor(moves or 0)),
 				tostring(math.floor(duration or 0)),
 				tostring(math.floor(nowTs)),
-			}, ";")
+			}
+			if acct then
+				fields[#fields + 1] = acct
+			end
+			return table.concat(fields, ";")
+		end
+		local msg = formatScoreMsg(sanitizeField(route or ""))
+		if #msg > Comms.MAX_BYTES then
+			-- Trim route name if needed to stay under 240-byte door
+			msg = formatScoreMsg(sanitizeField(route or ""):sub(1, 32))
 		end
 		self.Enqueue(msg, "CHANNEL")
 		if env.isInGuild() then
@@ -269,6 +298,7 @@ function Comms.New(addonNs, env)
 			addonNs.Ranks.MergeRecord({
 				guid = env.myGuid(),
 				name = env.myName(),
+				acct = acct,
 				best = math.floor(score or 0),
 				bestPPS = pps and (math.floor(pps * 10 + 0.5) / 10) or 0,
 				games = (addonNs.DB and addonNs.DB() and addonNs.DB().best and addonNs.DB().best.games) or 1,
@@ -276,6 +306,7 @@ function Comms.New(addonNs, env)
 				routeBest = (route and route ~= "") and math.floor(score or 0) or nil,
 				routePPS = (route and route ~= "" and pps) and (math.floor(pps * 10 + 0.5) / 10) or nil,
 				ts = nowTs,
+				isWeekEligible = true,
 			})
 		end
 	end
@@ -334,7 +365,7 @@ function Comms.New(addonNs, env)
 	end
 
 	local function encodeCompactRecord(guid, rec)
-		return table.concat({
+		local fields = {
 			sanitizeField(guid),
 			sanitizeField(rec.name or ""),
 			tostring(math.floor(rec.best or 0)),
@@ -342,7 +373,12 @@ function Comms.New(addonNs, env)
 			tostring(math.floor(rec.games or 0)),
 			tostring(math.floor(rec.weekBest or 0)),
 			tostring(math.floor(rec.lastSeen or 0)),
-		}, ",")
+		}
+		local acct = sanitizeAcct(rec.acct)
+		if acct then
+			fields[#fields + 1] = acct
+		end
+		return table.concat(fields, ",")
 	end
 
 	local function decodeCompactRecord(chunk)
@@ -355,10 +391,12 @@ function Comms.New(addonNs, env)
 		local games = tonumber(p[5])
 		local weekBest = tonumber(p[6])
 		local lastSeen = tonumber(p[7])
+		local acct = sanitizeAcct(p[8])
 		if not guid or guid == "" or not best or not bestPPS or not lastSeen then return nil end
 		return {
 			guid = guid,
 			name = name,
+			acct = acct,
 			best = best,
 			bestPPS = bestPPS,
 			games = games or 0,
@@ -417,7 +455,7 @@ function Comms.New(addonNs, env)
 		local chunks = {}
 		local cur = {}
 		local curLen = 0
-		local headerReserve = 20 -- "1;R;99;99;qid;"
+		local headerReserve = 24 -- "1;R;99;99;12345678;"
 		for _, item in ipairs(encodedList) do
 			local addLen = #item.str + (curLen > 0 and 1 or 0)
 			if curLen + addLen + headerReserve > Comms.MAX_BYTES then
@@ -469,16 +507,18 @@ function Comms.New(addonNs, env)
 			local best = tonumber(parts[5])
 			local bestPPS = tonumber(parts[6])
 			local games = tonumber(parts[7])
+			local acct = sanitizeAcct(parts[8])
 			if not guid or guid == "" or not best or not bestPPS then return end
 			-- Sender binding when client provides senderGuid
 			if senderGuid and senderGuid ~= "" and senderGuid ~= guid then return end
 			if Board and not Board.IsPlausibleScore(best, bestPPS, nil, nil) then return end
 
-			presence[guid] = { name = name, lastHeard = now }
+			presence[guid] = { name = name, lastHeard = now, acct = acct }
 			if addonNs.Ranks and addonNs.Ranks.MergeRecord and best > 0 then
 				addonNs.Ranks.MergeRecord({
 					guid = guid,
 					name = name,
+					acct = acct,
 					best = best,
 					bestPPS = bestPPS,
 					games = games or 0,
@@ -496,6 +536,7 @@ function Comms.New(addonNs, env)
 			local moves = tonumber(parts[9])
 			local dur = tonumber(parts[10])
 			local ts = tonumber(parts[11])
+			local acct = sanitizeAcct(parts[12])
 			if not guid or guid == "" or not score then return end
 			-- Strict sender binding: nobody may report another player's score
 			if senderGuid and senderGuid ~= "" and senderGuid ~= guid then return end
@@ -503,11 +544,12 @@ function Comms.New(addonNs, env)
 			if not isTimestampValid(ts) then return end
 			if Board and not Board.IsPlausibleScore(score, pps, moves, dur) then return end
 
-			presence[guid] = { name = name, lastHeard = now }
+			presence[guid] = { name = name, lastHeard = now, acct = acct }
 			if addonNs.Ranks and addonNs.Ranks.MergeRecord then
 				addonNs.Ranks.MergeRecord({
 					guid = guid,
 					name = name,
+					acct = acct,
 					best = score,
 					bestPPS = pps or 0,
 					route = (route and route ~= "") and route or nil,
@@ -597,6 +639,7 @@ function Comms.New(addonNs, env)
 
 	function self.Start()
 		loginTime = env.getTime()
+		tagMyRankAcct()
 		env.registerPrefix(Comms.PREFIX)
 		networkOn = addonNs.Get and (addonNs.Get("network") ~= false) or true
 		if networkOn then
@@ -624,6 +667,7 @@ local function makeWoWEnv()
 		random = function() return math.random() end,
 		myGuid = function() return UnitGUID and UnitGUID("player") or "Player-0-0" end,
 		myName = function() return UnitName and UnitName("player") or "Player" end,
+		myAcct = function() return ns.GetAcctId and ns.GetAcctId() or "" end,
 		isInGuild = function() return IsInGuild and IsInGuild() or false end,
 		fallbackDist = function()
 			if IsInRaid and IsInRaid() then return "RAID" end

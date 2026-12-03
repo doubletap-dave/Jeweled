@@ -89,6 +89,7 @@ local function createSimWorld(baseEpoch)
 			end,
 			myGuid = function() return client.guid end,
 			myName = function() return client.name end,
+			myAcct = function() return opts.acct end,
 			isInGuild = function() return client.inGuild end,
 			fallbackDist = function() return client.inGuild and "GUILD" or nil end,
 			registerPrefix = function() end,
@@ -292,6 +293,100 @@ do
 	check("guild_bottom_alliance_private", aGuild[#aGuild].guildTitle == "Private", tostring(aGuild[#aGuild].guildTitle))
 	check("guild_top_horde_high_warlord", hGuild[1].guildTitle == "High Warlord", tostring(hGuild[1].guildTitle))
 	check("guild_bottom_horde_scout", hGuild[#hGuild].guildTitle == "Scout", tostring(hGuild[#hGuild].guildTitle))
+end
+
+-- TEST 5: Leaderboard deduplication (explicit acctId, same-name, legacy alt-clones, & no false merges)
+do
+	local world = createSimWorld(1796008880)
+	local viewer = world.addClient(1, "Viewer", 0)
+	local Ranks = viewer.ns.Ranks
+	local now = 1796008880
+
+	-- Seed exact shape of live 1.0.1 SavedVariables (18 raw GUID records -> 10 unique players)
+	local liveSample = {
+		{ guid = "Player-6928-0053B123", name = "Eris",         best = 588700, bestPPS = 269.8,  games = 2, ts = now - 500 },
+		{ guid = "Player-6928-01772CBE", name = "Wakamo",       best = 351600, bestPPS = 269.8,  games = 2, ts = now - 600 },
+		{ guid = "Player-6924-013920C2", name = "Percival",     best = 480500, bestPPS = 1702.5, games = 0, ts = now - 400 },
+		{ guid = "Player-6929-04A442CC", name = "Incorrigible", best = 327000, bestPPS = 237.5,  games = 2, ts = now - 700 },
+		{ guid = "Player-6929-00845076", name = "Ludwig",       best = 327000, bestPPS = 163.3,  games = 8, ts = now - 100 },
+		{ guid = "Player-6930-03149511", name = "Athena",       best = 200400, bestPPS = 239.2,  games = 0, ts = now - 900 },
+		{ guid = "Player-6932-05123411", name = "Athena",       best = 139950, bestPPS = 117.9,  games = 0, ts = now - 300 },
+		{ guid = "Player-7055-03416960", name = "Saoirse",      best = 175450, bestPPS = 321.5,  games = 7, ts = now - 200 },
+		{ guid = "Player-7055-018F3655", name = "Eidheann",     best = 44400,  bestPPS = 321.5,  games = 5, ts = now - 800 },
+		{ guid = "Player-6796-056E71AC", name = "Liliana",      best = 153400, bestPPS = 0,      games = 0, ts = now - 50  },
+		{ guid = "Player-6927-004AB06D", name = "Jon",          best = 146350, bestPPS = 336.8,  games = 0, ts = now - 150 },
+		{ guid = "Player-6927-04E91A13", name = "Manny",        best = 81950,  bestPPS = 335.1,  games = 0, ts = now - 450 },
+		{ guid = "Player-6927-0614990A", name = "Manny",        best = 81950,  bestPPS = 335.1,  games = 0, ts = now - 250 },
+		{ guid = "Player-6927-004B1332", name = "Übel",         best = 81950,  bestPPS = 335.1,  games = 0, ts = now - 550 },
+		{ guid = "Player-6927-04DE815F", name = "Fayle",        best = 81950,  bestPPS = 335.1,  games = 0, ts = now - 650 },
+		{ guid = "Player-6800-00D060CB", name = "Cellilin",     best = 69200,  bestPPS = 0,      games = 0, ts = now - 350 },
+		{ guid = "Player-6800-04E306DE", name = "Celebrimbor",  best = 37350,  bestPPS = 118.9,  games = 0, ts = now - 950 },
+		{ guid = "Player-6800-0449CE9C", name = "Arsaine",      best = 37350,  bestPPS = 118.9,  games = 0, ts = now - 990 },
+	}
+	for _, r in ipairs(liveSample) do
+		Ranks.MergeRecord(r, now)
+	end
+
+	-- Raw db.ranks MUST keep all 18 records untouched (never delete communicated data)
+	local rawCount = 0
+	for _ in pairs(viewer.db.ranks) do rawCount = rawCount + 1 end
+	check("raw_ranks_preserved", rawCount == 18, "expected 18 raw records, got " .. rawCount)
+
+	-- Global view deduplicates 18 -> 10 unique players
+	local rows, total = Ranks.BuildView("global", { nowTs = now })
+	check("live_dedup_18_to_10", total == 10 and #rows == 10, "expected 10, got " .. tostring(total))
+	check("dedup_rank1_eris", rows[1].name == "Eris" and rows[1].score == 588700, tostring(rows[1].name))
+	check("dedup_rank2_percival", rows[2].name == "Percival" and rows[2].score == 480500, tostring(rows[2].name))
+	-- Ludwig & Incorrigible tied at 327000; Ludwig was seen more recently
+	check("dedup_tied_prefers_recent", rows[3].name == "Ludwig" and rows[3].games == 8 and rows[3].bestPPS == 237.5,
+		tostring(rows[3].name) .. " games=" .. tostring(rows[3].games))
+	-- Athena x2 collapsed to highest score (200400)
+	check("dedup_same_name_athena", rows[4].name == "Athena" and rows[4].score == 200400, tostring(rows[4].name))
+	-- Searching by collapsed alt name ("fayle" / "wakamo") still finds the player row
+	local searchFayle = Ranks.BuildView("global", { nowTs = now, search = "fayle" })
+	check("search_finds_collapsed_alt", #searchFayle == 1 and searchFayle[1].name == "Manny",
+		"count=" .. #searchFayle .. " name=" .. tostring(searchFayle[1] and searchFayle[1].name))
+
+	-- Explicit acctId merges alts across different servers and completely different scores
+	Ranks.MergeRecord({ guid = "Player-9001-00000001", name = "MainHero", acct = "acct_alpha1", best = 250000, bestPPS = 90.0, games = 4, ts = now - 50 }, now)
+	Ranks.MergeRecord({ guid = "Player-9002-00000002", name = "BankAlt",  acct = "acct_alpha1", best = 1200,   bestPPS = 0,    games = 1, ts = now - 10 }, now)
+	-- Conflicting explicit acctIds are NEVER merged even with identical serverId, best, and bestPPS
+	Ranks.MergeRecord({ guid = "Player-9003-00000003", name = "TwinOne",  acct = "acct_beta1",  best = 55000,  bestPPS = 144.4, games = 3, ts = now - 20 }, now)
+	Ranks.MergeRecord({ guid = "Player-9003-00000004", name = "TwinTwo",  acct = "acct_gamma2", best = 55000,  bestPPS = 144.4, games = 3, ts = now - 20 }, now)
+
+	local rows2, total2 = Ranks.BuildView("global", { nowTs = now })
+	-- 10 existing + 1 (MainHero+BankAlt) + 2 (TwinOne, TwinTwo kept separate) = 13
+	check("acct_merge_and_conflict_guard", total2 == 13 and #rows2 == 13, "expected 13, got " .. tostring(total2))
+end
+
+-- TEST 6: Wire protocol backwards-compatibility (1.0.2 optional acctId <-> legacy 1.0.1 peers)
+do
+	local world = createSimWorld(1796008880)
+	local mainToon = world.addClient(1, "AlphaMain", 42000, { pps = 88.5, acct = "aabbcc1122" })
+	local altToon  = world.addClient(2, "AlphaAlt",  42000, { pps = 88.5, acct = "aabbcc1122" })
+	local legacy   = world.addClient(3, "LegacyPeer", 19000, { pps = 44.2 }) -- no acctId (1.0.1)
+
+	mainToon.comms.Start()
+	altToon.comms.Start()
+	legacy.comms.Start()
+	world.runUntil(40)
+
+	-- Broadcast a live score from mainToon (includes optional 12th field acctId)
+	mainToon.comms.BroadcastScore(61000, 122.3, "flight", "Stormwind->Ironforge", 35, 180)
+	world.runUntil(60)
+
+	-- Legacy peer received and parsed 1.0.2 H, S, and R packets cleanly (all <= 240 bytes)
+	check("wire_compat_max_240", world.maxPacketBytes <= 240, "max=" .. world.maxPacketBytes)
+	check("wire_compat_legacy_parsed_score", legacy.db.ranks[mainToon.guid] ~= nil and legacy.db.ranks[mainToon.guid].best == 61000)
+
+	-- Viewer sees 3 raw GUID records in db.ranks, deduplicated to 2 unique players (AlphaMain + LegacyPeer)
+	local rawN = 0
+	for _ in pairs(legacy.db.ranks) do rawN = rawN + 1 end
+	local viewRows, viewTotal = legacy.ns.Ranks.BuildView("global", { nowTs = world.baseEpoch + 60 })
+	check("wire_compat_raw_3_dedup_2", rawN == 3 and viewTotal == 2,
+		"raw=" .. rawN .. " view=" .. tostring(viewTotal))
+	check("wire_compat_online_counts_unique_accts", legacy.comms.GetOnlineCount() == 2,
+		"online=" .. tostring(legacy.comms.GetOnlineCount()))
 end
 
 print(string.format("ALL %d COMMS & RANKS SIMULATION TESTS PASSED", passed))

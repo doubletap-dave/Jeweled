@@ -39,6 +39,24 @@ local function currentWeekBucket(nowTs)
 	return math.floor((nowTs or 0) / Ranks.WEEK_SECONDS)
 end
 
+local function normalizeName(name)
+	if type(name) ~= "string" then return "" end
+	local short = name:match("^([^%-]+)") or name
+	return (short:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+end
+
+local function extractServerId(guid)
+	if type(guid) ~= "string" then return nil end
+	return guid:match("^Player%-(%d+)%-")
+end
+
+local function sanitizeAcct(s)
+	if type(s) ~= "string" or s == "" then return nil end
+	local clean = s:gsub("[^%w_%-]", ""):sub(1, 16)
+	if clean == "" then return nil end
+	return clean
+end
+
 -- Monotonic per-GUID max merge (a lower score never overwrites a higher score)
 function Ranks.MergeRecord(rec, nowTs)
 	local db = ns.DB and ns.DB()
@@ -65,6 +83,10 @@ function Ranks.MergeRecord(rec, nowTs)
 
 	if rec.name and rec.name ~= "" then
 		cur.name = rec.name
+	end
+	local acct = sanitizeAcct(rec.acct)
+	if acct then
+		cur.acct = acct
 	end
 	if (rec.best or 0) > (cur.best or 0) then
 		cur.best = rec.best
@@ -168,6 +190,182 @@ local function buildGuildRosterMap()
 	return map
 end
 
+-- Helper: does this (possibly deduplicated) leaderboard row represent the local player?
+local function isRowMe(row, myGuid, myAcct)
+	if not row then return false end
+	if myGuid and (row.guid == myGuid or (row.guids and row.guids[myGuid])) then
+		return true
+	end
+	if myAcct and myAcct ~= "" and row.acct and row.acct == myAcct then
+		return true
+	end
+	return false
+end
+
+-- Deduplicate candidate records into one row per player/account without deleting
+-- any underlying raw GUID records in db.ranks (keeps live wire sync intact).
+-- Grouping rules (never merging two groups with conflicting explicit acct IDs):
+--   1. Same explicit per-account ID (`acct`, emitted by 1.0.2+ clients)
+--   2. Same normalized character name (e.g. deleted/recreated toon or cluster dup)
+--   3. Legacy 1.0.1 alt-clones on the same serverId sharing exact `best >= 10000`
+--      or exact non-integer `bestPPS >= 10` (from shared account-wide db.best)
+local function dedupEntries(entries)
+	local n = #entries
+	if n <= 1 then
+		local out = {}
+		for i = 1, n do
+			local e = entries[i]
+			out[i] = {
+				guid = e.guid,
+				guids = { [e.guid] = true },
+				acct = e.acct,
+				name = e.name,
+				_names = { [e.normName] = true },
+				score = e.score,
+				best = e.best,
+				bestPPS = e.bestPPS,
+				games = e.games,
+				lastSeen = e.lastSeen,
+			}
+		end
+		return out
+	end
+
+	local parent = {}
+	local groupAcct = {}
+	for i = 1, n do
+		parent[i] = i
+		groupAcct[i] = entries[i].acct
+	end
+
+	local function find(x)
+		while parent[x] ~= x do
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		end
+		return x
+	end
+
+	local function tryUnion(a, b)
+		local ra, rb = find(a), find(b)
+		if ra == rb then return false end
+		local aa, ab = groupAcct[ra], groupAcct[rb]
+		if aa and ab and aa ~= ab then return false end
+		parent[rb] = ra
+		if not aa and ab then
+			groupAcct[ra] = ab
+		end
+		return true
+	end
+
+	-- Pass 1: Explicit account ID (100% deterministic for 1.0.2+ clients)
+	local byAcct = {}
+	for i = 1, n do
+		local a = entries[i].acct
+		if a then
+			if byAcct[a] then
+				tryUnion(byAcct[a], i)
+			else
+				byAcct[a] = i
+			end
+		end
+	end
+
+	-- Pass 2: Same normalized character name
+	local byName = {}
+	for i = 1, n do
+		local nm = entries[i].normName
+		if nm ~= "" then
+			if byName[nm] then
+				tryUnion(byName[nm], i)
+			else
+				byName[nm] = i
+			end
+		end
+	end
+
+	-- Pass 3: Legacy alt-clone heuristic on same serverId (exact best >= 10000)
+	local byServerBest = {}
+	for i = 1, n do
+		local e = entries[i]
+		if e.serverId and (e.best or 0) >= 10000 then
+			local key = e.serverId .. ":" .. tostring(math.floor(e.best))
+			if byServerBest[key] then
+				tryUnion(byServerBest[key], i)
+			else
+				byServerBest[key] = i
+			end
+		end
+	end
+
+	-- Pass 4: Legacy alt-clone heuristic on same serverId (exact fractional bestPPS >= 10)
+	local byServerPPS = {}
+	for i = 1, n do
+		local e = entries[i]
+		local pps10 = math.floor((e.bestPPS or 0) * 10 + 0.5)
+		if e.serverId and pps10 >= 100 and (pps10 % 10) ~= 0 then
+			local key = e.serverId .. ":" .. tostring(pps10)
+			if byServerPPS[key] then
+				tryUnion(byServerPPS[key], i)
+			else
+				byServerPPS[key] = i
+			end
+		end
+	end
+
+	-- Collapse each connected component into one representative row
+	local groups = {}
+	local order = {}
+	for i = 1, n do
+		local r = find(i)
+		local e = entries[i]
+		local g = groups[r]
+		if not g then
+			g = {
+				guid = e.guid,
+				guids = { [e.guid] = true },
+				acct = groupAcct[r],
+				name = e.name,
+				_names = { [e.normName] = true },
+				score = e.score,
+				best = e.best,
+				bestPPS = e.bestPPS,
+				games = e.games,
+				lastSeen = e.lastSeen,
+				_repScore = e.score,
+				_repSeen = e.lastSeen,
+			}
+			groups[r] = g
+			order[#order + 1] = g
+		else
+			g.guids[e.guid] = true
+			if e.normName ~= "" then g._names[e.normName] = true end
+			if not g.acct and groupAcct[r] then g.acct = groupAcct[r] end
+			if e.score > g.score then g.score = e.score end
+			if e.best > g.best then g.best = e.best end
+			if e.bestPPS > g.bestPPS then g.bestPPS = e.bestPPS end
+			if e.games > g.games then g.games = e.games end
+			if e.lastSeen > g.lastSeen then g.lastSeen = e.lastSeen end
+			-- Pick display name from highest tab score, breaking ties by most recently seen
+			local betterRep = (e.score > g._repScore)
+				or (e.score == g._repScore and e.lastSeen > g._repSeen)
+				or (e.score == g._repScore and e.lastSeen == g._repSeen and e.name < g.name)
+			if betterRep then
+				g.guid = e.guid
+				g.name = e.name
+				g._repScore = e.score
+				g._repSeen = e.lastSeen
+			end
+		end
+	end
+
+	for i = 1, #order do
+		order[i]._repScore = nil
+		order[i]._repSeen = nil
+	end
+	return order
+end
+
 -- Build sorted rows for any tab: "global" | "pps" | "week" | "guild" | "routes"
 function Ranks.BuildView(tab, opts)
 	opts = opts or {}
@@ -179,7 +377,7 @@ function Ranks.BuildView(tab, opts)
 	local routeFilter = opts.route
 	local curBucket = currentWeekBucket(nowTs)
 
-	local list = {}
+	local entries = {}
 	for guid, rec in pairs(ranks) do
 		local include = true
 		local val = rec.best or 0
@@ -206,9 +404,13 @@ function Ranks.BuildView(tab, opts)
 		end
 
 		if include then
-			list[#list + 1] = {
+			local name = rec.name or "Unknown"
+			entries[#entries + 1] = {
 				guid = guid,
-				name = rec.name or "Unknown",
+				acct = sanitizeAcct(rec.acct),
+				serverId = extractServerId(guid),
+				name = name,
+				normName = normalizeName(name),
 				score = val,
 				best = rec.best or 0,
 				bestPPS = rec.bestPPS or 0,
@@ -217,6 +419,8 @@ function Ranks.BuildView(tab, opts)
 			}
 		end
 	end
+
+	local list = dedupEntries(entries)
 
 	-- Primary true-rank sort descending by metric
 	table.sort(list, function(a, b)
@@ -237,7 +441,16 @@ function Ranks.BuildView(tab, opts)
 	if search ~= "" then
 		local filtered = {}
 		for _, row in ipairs(list) do
-			if row.name:lower():find(search, 1, true) then
+			local matched = row.name:lower():find(search, 1, true) ~= nil
+			if not matched and row._names then
+				for altName in pairs(row._names) do
+					if altName:find(search, 1, true) then
+						matched = true
+						break
+					end
+				end
+			end
+			if matched then
 				filtered[#filtered + 1] = row
 			end
 		end
@@ -261,17 +474,18 @@ end
 
 function Ranks.GetMyStandings()
 	local myGuid = UnitGUID and UnitGUID("player")
-	if not myGuid then return nil, nil end
+	local myAcct = ns.GetAcctId and ns.GetAcctId() or nil
+	if not myGuid and not myAcct then return nil, nil end
 	local gList = Ranks.BuildView("global")
 	local gRank
 	for _, r in ipairs(gList) do
-		if r.guid == myGuid then gRank = r.rank; break end
+		if isRowMe(r, myGuid, myAcct) then gRank = r.rank; break end
 	end
 	local guildRank, guildTitle
 	if IsInGuild and IsInGuild() then
 		local gl = Ranks.BuildView("guild")
 		for _, r in ipairs(gl) do
-			if r.guid == myGuid then
+			if isRowMe(r, myGuid, myAcct) then
 				guildRank = r.rank
 				guildTitle = r.guildTitle
 				break
@@ -352,6 +566,7 @@ end
 local function renderRows()
 	if not boardWin then return end
 	local myGuid = UnitGUID and UnitGUID("player")
+	local myAcct = ns.GetAcctId and ns.GetAcctId() or nil
 	local maxOff = math.max(0, #currentRows - VISIBLE_ROWS)
 	if scrollOffset > maxOff then scrollOffset = maxOff end
 	if scrollOffset < 0 then scrollOffset = 0 end
@@ -372,7 +587,7 @@ local function renderRows()
 		local w = rowWidgets[i]
 		local row = currentRows[scrollOffset + i]
 		if row then
-			local isMe = (myGuid and row.guid == myGuid)
+			local isMe = isRowMe(row, myGuid, myAcct)
 			local rankColor = "textDim"
 			if row.rank == 1 then rankColor = "quest"
 			elseif row.rank == 2 then rankColor = "text"
@@ -451,8 +666,9 @@ local function refreshBoard(centerOnMe)
 
 	if centerOnMe then
 		local myGuid = UnitGUID and UnitGUID("player")
+		local myAcct = ns.GetAcctId and ns.GetAcctId() or nil
 		for idx, r in ipairs(currentRows) do
-			if myGuid and r.guid == myGuid then
+			if isRowMe(r, myGuid, myAcct) then
 				scrollOffset = math.max(0, idx - math.floor(VISIBLE_ROWS / 2))
 				break
 			end

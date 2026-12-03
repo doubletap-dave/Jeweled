@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 - 2026-12-03
+
+Deduplicate leaderboard to one row per player/account across alts and duplicate character names while keeping all live wire protocol data backwards-compatible with 1.0.1.
+
 ## 1.0.1 - 2026-11-25
 
 Pin CurseForge releases exclusively to World of Warcraft: Forever 1.60.1.

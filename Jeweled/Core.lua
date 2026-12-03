@@ -3,7 +3,7 @@
 
 local ADDON, ns = ...
 ns.ADDON = ADDON
-ns.VERSION = "1.0.1"
+ns.VERSION = "1.0.2"
 ns.SCHEMA_VERSION = 1
 
 local DEFAULTS = {
@@ -78,6 +78,46 @@ end
 
 function ns.CharDB()
 	return JeweledCharDB
+end
+
+local function generateAcctId()
+	local btag = nil
+	if BNGetInfo then
+		local ok, _, tag = pcall(BNGetInfo)
+		if ok and type(tag) == "string" and tag ~= "" then
+			btag = tag
+		end
+	end
+	local seedStr
+	if btag then
+		seedStr = "jwl-acct-v1|" .. btag
+	else
+		local guid = UnitGUID and UnitGUID("player") or "Player-0-0"
+		local now = time and time() or 0
+		local rnd = math.random(1, 2147483646)
+		seedStr = "jwl-acct-v1|" .. tostring(guid) .. "|" .. tostring(now) .. "|" .. tostring(rnd)
+	end
+	local h1 = 5381
+	local h2 = 216613626
+	for i = 1, #seedStr do
+		local b = string.byte(seedStr, i)
+		h1 = (h1 * 33 + b) % 2147483647
+		h2 = (h2 * 65599 + b) % 2147483647
+	end
+	return string.format("%06x%04x", h1 % 16777216, h2 % 65536)
+end
+
+-- Opaque, privacy-safe per-account ID (persisted in account-wide JeweledDB)
+function ns.GetAcctId()
+	local db = JeweledDB
+	if db and type(db.acctId) == "string" and db.acctId ~= "" then
+		return db.acctId
+	end
+	local id = generateAcctId()
+	if db then
+		db.acctId = id
+	end
+	return id
 end
 
 function ns.Get(key)
